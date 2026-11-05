@@ -42,12 +42,77 @@ final class BatteryReader {
         }
     }
 
+    /// Kept alive between samples so we don't re-scan the registry every time.
+    private var service: io_service_t = 0
+
+    deinit {
+        if service != 0 { IOObjectRelease(service) }
+    }
+
     func sample() -> Snapshot {
         let ac = Snapshot(isPresent: false, level: 1, isCharging: false, isCharged: false,
                           timeRemainingMinutes: nil, cycleCount: nil, health: nil,
                           healthSource: .none, fullChargeMah: nil, designMah: nil,
                           condition: nil, temperatureC: nil, powerSource: "AC")
-        guard let b = Self.readBattery() else { return ac }
+        guard let dict = batteryProperties() else { return ac }
+
+        // No battery installed (desktop Macs) -> treat as absent.
+        if let installed = dict["BatteryInstalled"] as? NSNumber, !installed.boolValue { return ac }
+        guard dict["CurrentCapacity"] != nil, dict["MaxCapacity"] != nil else { return ac }
+
+        let num = { (k: String) -> NSNumber? in dict[k] as? NSNumber }
+        var b = RawBattery()
+        // Apple Silicon reports Current/MaxCapacity as percentages (0-100)
+        // while DesignCapacity stays raw — so prefer the raw keys when present.
+        if let rawMax = num("AppleRawMaxCapacity")?.intValue, rawMax > 0 {
+            b.rawMaxCapacity = rawMax
+            b.maxCapacity = rawMax
+            b.currentCapacity = num("AppleRawCurrentCapacity")?.intValue ?? rawMax
+        } else {
+            b.currentCapacity = num("CurrentCapacity")?.intValue ?? 0
+            b.maxCapacity = num("MaxCapacity")?.intValue ?? 0
+        }
+        // macOS 27 / Tahoe "Maximum Capacity" source: stable nominal value.
+        // On newer Apple Silicon the mAh keys live inside the nested
+        // BatteryData dictionary (top level only carries 0-100 percentages),
+        // so merge from there when the top level has no raw values.
+        let sub = dict["BatteryData"] as? [String: Any]
+        let subNum = { (k: String) -> NSNumber? in sub?[k] as? NSNumber }
+        if let nominal = num("NominalChargeCapacity")?.intValue, nominal > 0 {
+            b.nominalCapacity = nominal
+        } else if let nominal = subNum("NominalChargeCapacity")?.intValue, nominal > 0 {
+            b.nominalCapacity = nominal
+        } else if let rawNominal = (num("AppleRawNominalCapacity") ?? subNum("AppleRawNominalCapacity"))?.intValue,
+                  rawNominal > 0 {
+            b.nominalCapacity = rawNominal
+        }
+        if b.rawMaxCapacity == nil {
+            if let full = subNum("FullChargeCapacity")?.intValue, full > 0 {
+                b.rawMaxCapacity = full
+            }
+        }
+        if b.designCapacity == nil {
+            b.designCapacity = subNum("DesignCapacity")?.intValue
+        }
+        b.cycleCount = num("CycleCount")?.intValue
+        b.isCharging = num("IsCharging")?.boolValue ?? false
+        b.fullyCharged = num("FullyCharged")?.boolValue ?? false
+        b.externalConnected = num("ExternalConnected")?.boolValue ?? false
+        b.permanentFailure = (num("PermanentFailureStatus")?.intValue ?? 0) != 0
+
+        // TimeRemaining is minutes (65535 = unknown/calculating).
+        let timeKeys = ["TimeRemaining", "AvgTimeToEmpty", "AvgTimeToFull"]
+        for k in timeKeys {
+            if let t = num(k)?.intValue, t > 0, t < 65535 {
+                b.minutesRemaining = t
+                break
+            }
+        }
+        // Temperature is 0.1 Kelvin units (e.g. ~3020 = ~29°C).
+        if let t = num("Temperature")?.doubleValue {
+            let c = t / 10.0 - 273.15
+            if c > -40, c < 100 { b.temperatureC = c }
+        }
 
         let level = b.maxCapacity > 0 ? Double(b.currentCapacity) / Double(b.maxCapacity) : 0
         // macOS 27 style: NominalChargeCapacity first, then raw max, then legacy.
@@ -110,76 +175,30 @@ final class BatteryReader {
         var temperatureC: Double?
     }
 
-    private static func readBattery() -> RawBattery? {
+    /// Reuse the cached service; rematch once if it went away (sleep/wake,
+    /// hot-swap) so the card recovers without a relaunch.
+    private func batteryProperties() -> [String: Any]? {
+        if service != 0, let dict = Self.properties(of: service) { return dict }
+        if service != 0 {
+            IOObjectRelease(service)
+            service = 0
+        }
         let matching = IOServiceMatching("AppleSmartBattery")
         var iterator: io_iterator_t = 0
-        guard IOServiceGetMatchingServices(kIOMainPortDefault, matching, &iterator) == KERN_SUCCESS else { return nil }
+        guard IOServiceGetMatchingServices(kIOMainPortDefault, matching, &iterator) == KERN_SUCCESS else {
+            return nil
+        }
         defer { IOObjectRelease(iterator) }
-        let service = IOIteratorNext(iterator)
-        guard service != 0 else { return nil }
-        defer { IOObjectRelease(service) }
+        let found = IOIteratorNext(iterator)
+        guard found != 0 else { return nil }
+        service = found
+        return Self.properties(of: found)
+    }
 
+    private static func properties(of service: io_service_t) -> [String: Any]? {
         var props: Unmanaged<CFMutableDictionary>?
         guard IORegistryEntryCreateCFProperties(service, &props, kCFAllocatorDefault, 0) == KERN_SUCCESS,
               let dict = props?.takeRetainedValue() as? [String: Any] else { return nil }
-
-        // No battery installed (desktop Macs) -> treat as absent.
-        if let installed = dict["BatteryInstalled"] as? NSNumber, !installed.boolValue { return nil }
-        guard dict["CurrentCapacity"] != nil, dict["MaxCapacity"] != nil else { return nil }
-
-        let num = { (k: String) -> NSNumber? in dict[k] as? NSNumber }
-        var out = RawBattery()
-        // Apple Silicon reports Current/MaxCapacity as percentages (0-100)
-        // while DesignCapacity stays raw — so prefer the raw keys when present.
-        if let rawMax = num("AppleRawMaxCapacity")?.intValue, rawMax > 0 {
-            out.rawMaxCapacity = rawMax
-            out.maxCapacity = rawMax
-            out.currentCapacity = num("AppleRawCurrentCapacity")?.intValue ?? rawMax
-        } else {
-            out.currentCapacity = num("CurrentCapacity")?.intValue ?? 0
-            out.maxCapacity = num("MaxCapacity")?.intValue ?? 0
-        }
-        // macOS 27 / Tahoe "Maximum Capacity" source: stable nominal value.
-        // On newer Apple Silicon the mAh keys live inside the nested
-        // BatteryData dictionary (top level only carries 0-100 percentages),
-        // so merge from there when the top level has no raw values.
-        let sub = dict["BatteryData"] as? [String: Any]
-        let subNum = { (k: String) -> NSNumber? in sub?[k] as? NSNumber }
-        if let nominal = num("NominalChargeCapacity")?.intValue, nominal > 0 {
-            out.nominalCapacity = nominal
-        } else if let nominal = subNum("NominalChargeCapacity")?.intValue, nominal > 0 {
-            out.nominalCapacity = nominal
-        } else if let rawNominal = (num("AppleRawNominalCapacity") ?? subNum("AppleRawNominalCapacity"))?.intValue,
-                  rawNominal > 0 {
-            out.nominalCapacity = rawNominal
-        }
-        if out.rawMaxCapacity == nil {
-            if let full = subNum("FullChargeCapacity")?.intValue, full > 0 {
-                out.rawMaxCapacity = full
-            }
-        }
-        if out.designCapacity == nil {
-            out.designCapacity = subNum("DesignCapacity")?.intValue
-        }
-        out.cycleCount = num("CycleCount")?.intValue
-        out.isCharging = num("IsCharging")?.boolValue ?? false
-        out.fullyCharged = num("FullyCharged")?.boolValue ?? false
-        out.externalConnected = num("ExternalConnected")?.boolValue ?? false
-        out.permanentFailure = (num("PermanentFailureStatus")?.intValue ?? 0) != 0
-
-        // TimeRemaining is minutes (65535 = unknown/calculating).
-        let timeKeys = ["TimeRemaining", "AvgTimeToEmpty", "AvgTimeToFull"]
-        for k in timeKeys {
-            if let t = num(k)?.intValue, t > 0, t < 65535 {
-                out.minutesRemaining = t
-                break
-            }
-        }
-        // Temperature is 0.1 Kelvin units (e.g. ~3020 = ~29°C).
-        if let t = num("Temperature")?.doubleValue {
-            let c = t / 10.0 - 273.15
-            if c > -40, c < 100 { out.temperatureC = c }
-        }
-        return out
+        return dict
     }
 }

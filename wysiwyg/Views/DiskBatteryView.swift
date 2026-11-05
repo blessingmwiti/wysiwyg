@@ -1,6 +1,6 @@
 import SwiftUI
 
-struct DiskBatteryView: View {
+struct DiskBatteryView: View, Equatable {
     let disk: DiskReader.Snapshot
     let battery: BatteryReader.Snapshot
 

@@ -28,11 +28,7 @@ struct CPUView: View {
                     tint: .teal
                 )
             } else if !snap.perCore.isEmpty {
-                LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 4), count: 4), spacing: 4) {
-                    ForEach(Array(snap.perCore.enumerated()), id: \.offset) { _, v in
-                        UsageBar(fraction: v, tint: v > 0.85 ? .red : .blue)
-                    }
-                }
+                CoreBarGrid(values: snap.perCore, tint: .blue)
             }
         }
     }
@@ -53,11 +49,7 @@ struct CPUView: View {
                 Text("collecting…")
                     .font(.system(size: 11)).foregroundStyle(.tertiary)
             } else {
-                LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 4), count: 4), spacing: 4) {
-                    ForEach(Array(cores.enumerated()), id: \.offset) { _, v in
-                        UsageBar(fraction: v, tint: v > 0.85 ? .red : tint)
-                    }
-                }
+                CoreBarGrid(values: cores, tint: tint)
             }
         }
     }

@@ -44,18 +44,29 @@ enum FanSMC {
 
     // MARK: reads (unprivileged)
 
-    static func readFans() -> [FanHWInfo] {
-        guard let smc = FanSMCConnection.open() else { return [] }
-        defer { smc.close() }
-        let count = smc.fanCount() ?? 0
+    /// Open a private connection when `smc` is nil, or reuse the caller's
+    /// long-lived one (whose key-metadata cache makes refresh much cheaper).
+    static func readFans(using smc: FanSMCConnection? = nil) -> [FanHWInfo] {
+        let connection: FanSMCConnection
+        var owned = false
+        if let smc {
+            connection = smc
+        } else {
+            guard let fresh = FanSMCConnection.open() else { return [] }
+            connection = fresh
+            owned = true
+        }
+        defer { if owned { connection.close() } }
+
+        let count = connection.fanCount() ?? 0
         guard count > 0 else {
             var out: [FanHWInfo] = []
             for i in 0..<2 {
-                if let info = smc.fanInfo(index: i) { out.append(info) }
+                if let info = connection.fanInfo(index: i) { out.append(info) }
             }
             return out
         }
-        return (0..<min(count, 4)).compactMap { smc.fanInfo(index: $0) }
+        return (0..<min(count, 4)).compactMap { connection.fanInfo(index: $0) }
     }
 
     // MARK: writes (need root; pure — safe to call from helper CLI)
@@ -111,6 +122,14 @@ enum FanSMC {
 
 final class FanSMCConnection {
     private var conn: io_connect_t = 0
+    /// Key size/type learned once per connection: repeat reads then need only
+    /// READ_BYTES instead of a READ_KEYINFO + READ_BYTES pair.
+    private var keyMeta: [String: KeyMeta] = [:]
+    /// Probed once per connection — key names never change while it lives.
+    private var modeKeyCache: [Int: String] = [:]
+    private var modeKeyProbed = Set<Int>()
+    private var targetKeyCache: [Int: String] = [:]
+    private var targetKeyProbed = Set<Int>()
 
     static func open() -> FanSMCConnection? {
         let c = FanSMCConnection()
@@ -133,20 +152,37 @@ final class FanSMCConnection {
     }
 
     /// Mode key for a fan, probing M1–M4 casing first, then M5 lowercase.
+    /// The result (including "none") is cached for this connection.
     func modeKey(for index: Int) -> String? {
+        if modeKeyProbed.contains(index) { return modeKeyCache[index] }
+        modeKeyProbed.insert(index)
         let upper = String(format: "F%01dMd", index)
-        if keyExists(upper) { return upper }
+        if keyExists(upper) {
+            modeKeyCache[index] = upper
+            return upper
+        }
         let lower = String(format: "F%01dmd", index)
-        if keyExists(lower) { return lower }
+        if keyExists(lower) {
+            modeKeyCache[index] = lower
+            return lower
+        }
         return nil
     }
 
     /// Target-RPM key for a fan (uppercase on all probed hardware; lowercase fallback).
     func targetKey(for index: Int) -> String? {
+        if targetKeyProbed.contains(index) { return targetKeyCache[index] }
+        targetKeyProbed.insert(index)
         let upper = String(format: "F%01dTg", index)
-        if keyExists(upper) { return upper }
+        if keyExists(upper) {
+            targetKeyCache[index] = upper
+            return upper
+        }
         let lower = String(format: "F%01dtg", index)
-        if keyExists(lower) { return lower }
+        if keyExists(lower) {
+            targetKeyCache[index] = lower
+            return lower
+        }
         return nil
     }
 
@@ -251,29 +287,47 @@ final class FanSMCConnection {
 
     // MARK: protocol
 
-    private struct Value {
+    struct KeyMeta {
+        let size: UInt32
+        let type: String
+    }
+
+    /// Internal so SensorReader can share this client (one SMC connection,
+    /// one metadata cache) instead of carrying a duplicate copy.
+    struct Value {
         var dataSize: UInt32 = 0
         var dataType: String = ""
         var bytes: [UInt8] = Array(repeating: 0, count: 32)
     }
 
-    private func readKey(_ key: String) -> Value? {
+    func readKey(_ key: String) -> Value? {
         guard key.utf8.count == 4 else { return nil }
         var code: UInt32 = 0
         for b in key.utf8 { code = (code << 8) | UInt32(b) }
 
+        // Fast path: metadata is cached, so one READ_BYTES suffices.
+        if let meta = keyMeta[key], let val = readBytes(code: code, meta: meta) {
+            return val
+        }
+        keyMeta.removeValue(forKey: key)
+
+        // Slow path: learn size/type once, then read the value.
         var input = SMCParam(key: code, data8: 9)
         var output = SMCParam()
         guard call(&input, &output) == KERN_SUCCESS else { return nil }
+        let meta = KeyMeta(size: output.keyInfoSize, type: fourCC(output.keyInfoType))
+        guard meta.size > 0, meta.size <= 32 else { return nil }
+        keyMeta[key] = meta
+        return readBytes(code: code, meta: meta)
+    }
 
-        var val = Value()
-        val.dataSize = output.keyInfoSize
-        val.dataType = fourCC(output.keyInfoType)
-        guard val.dataSize > 0, val.dataSize <= 32 else { return nil }
-
-        input = SMCParam(key: code, data8: 5, keyInfoSize: output.keyInfoSize)
-        output = SMCParam()
+    private func readBytes(code: UInt32, meta: KeyMeta) -> Value? {
+        var input = SMCParam(key: code, data8: 5, keyInfoSize: meta.size)
+        var output = SMCParam()
         guard call(&input, &output) == KERN_SUCCESS else { return nil }
+        var val = Value()
+        val.dataSize = meta.size
+        val.dataType = meta.type
         val.bytes = output.byteArray
         return val
     }

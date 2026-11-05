@@ -40,12 +40,18 @@ final class MemoryReader {
 
     enum Pressure { case normal, warn, critical }
 
-    func sample() -> Snapshot {
-        let total = Sysctl.uint64("hw.memsize") ?? ProcessInfo.processInfo.physicalMemory
-        var pageSize: vm_size_t = 0
-        host_page_size(mach_host_self(), &pageSize)
-        let page = UInt64(max(1, pageSize))
+    // Fixed per boot — read once instead of on every 1 Hz tick.
+    private let total: UInt64
+    private let page: UInt64
 
+    init() {
+        total = Sysctl.uint64("hw.memsize") ?? ProcessInfo.processInfo.physicalMemory
+        var size: vm_size_t = 0
+        host_page_size(mach_host_self(), &size)
+        page = UInt64(max(1, size))
+    }
+
+    func sample() -> Snapshot {
         var vm = vm_statistics64()
         var count = mach_msg_type_number_t(MemoryLayout<vm_statistics64>.size / MemoryLayout<integer_t>.size)
         let kr: kern_return_t = withUnsafeMutablePointer(to: &vm) { ptr in

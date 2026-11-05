@@ -45,20 +45,70 @@ struct StatCard<Content: View>: View {
     }
 }
 
-/// Thin usage bar (CPU cores, memory pressure, disk).
+/// Thin usage bar (CPU cores, memory pressure, disk). Canvas = one draw call,
+/// no GeometryReader / ZStack layout overhead per bar.
 struct UsageBar: View {
     let fraction: Double
     let tint: Color
+
     var body: some View {
-        GeometryReader { geo in
-            ZStack(alignment: .leading) {
-                RoundedRectangle(cornerRadius: 3)
-                    .fill(.tertiary.opacity(0.4))
-                RoundedRectangle(cornerRadius: 3)
-                    .fill(tint.gradient)
-                    .frame(width: max(3, geo.size.width * min(1, max(0, fraction))))
-            }
+        Canvas { context, size in
+            guard size.width > 0, size.height > 0 else { return }
+            let radius = size.height / 2
+            let track = Path(roundedRect: CGRect(origin: .zero, size: size), cornerRadius: radius)
+            context.fill(track, with: .color(.secondary.opacity(0.18)))
+
+            let width = max(3, size.width * min(1, max(0, fraction)))
+            let fillRect = CGRect(x: 0, y: 0, width: min(width, size.width), height: size.height)
+            let fill = Path(roundedRect: fillRect, cornerRadius: radius)
+            context.fill(fill, with: .color(tint))
         }
         .frame(height: 6)
+        .accessibilityHidden(true)
+    }
+}
+
+/// Uniform grid of per-core bars for the E/P cluster blocks and the Intel
+/// fallback. Same visual language as the old LazyVGrid, but a single Canvas:
+/// no flex layout every tick, no view per core.
+struct CoreBarGrid: View {
+    let values: [Double]
+    let tint: Color
+    var columns: Int = 4
+
+    private let barHeight: CGFloat = 6
+    private let gap: CGFloat = 4
+
+    private var rowCount: Int {
+        guard !values.isEmpty else { return 0 }
+        return (values.count + columns - 1) / columns
+    }
+
+    var body: some View {
+        Canvas { context, size in
+            guard !values.isEmpty, size.width > 0 else { return }
+            let cellWidth = (size.width - gap * CGFloat(columns - 1)) / CGFloat(columns)
+            guard cellWidth > 0 else { return }
+
+            for (index, value) in values.enumerated() {
+                let row = index / columns
+                let column = index % columns
+                let origin = CGPoint(x: CGFloat(column) * (cellWidth + gap),
+                                     y: CGFloat(row) * (barHeight + gap))
+                let track = Path(roundedRect: CGRect(origin: origin,
+                                                     size: CGSize(width: cellWidth, height: barHeight)),
+                                 cornerRadius: 3)
+                context.fill(track, with: .color(.secondary.opacity(0.18)))
+
+                let fraction = min(1, max(0, value))
+                let filled = max(3, cellWidth * fraction)
+                let fill = Path(roundedRect: CGRect(origin: origin,
+                                                    size: CGSize(width: filled, height: barHeight)),
+                                cornerRadius: 3)
+                context.fill(fill, with: .color(value > 0.85 ? .red : tint))
+            }
+        }
+        .frame(height: CGFloat(rowCount) * barHeight + CGFloat(max(0, rowCount - 1)) * gap)
+        .accessibilityHidden(true)
     }
 }

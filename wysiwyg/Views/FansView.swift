@@ -80,8 +80,11 @@ struct FansView: View {
                     Image(systemName: "tortoise").font(.system(size: 10)).foregroundStyle(.secondary)
                     Slider(value: Binding(
                         get: { fan.manualFraction },
-                        set: { controller.setManualFraction($0, for: fan.index) }
-                    ), in: 0...1)
+                        set: { controller.setManualFraction($0, for: fan.index, commit: false) }
+                    ), in: 0...1, onEditingChanged: { editing in
+                        // Only touch the SMC once, when the drag ends.
+                        if !editing { controller.commitManualFraction(for: fan.index) }
+                    })
                     .tint(.cyan)
                     Image(systemName: "hare").font(.system(size: 10)).foregroundStyle(.secondary)
                     Text(String(format: "%.0f", fan.manualRPM))
@@ -100,7 +103,8 @@ struct FansView: View {
                 }
             }
 
-            if let err = fan.writeError {                HStack(spacing: 6) {
+            if let err = fan.writeError {
+                HStack(spacing: 6) {
                     Image(systemName: "exclamationmark.triangle.fill")
                         .foregroundStyle(.orange).font(.system(size: 10))
                     Text(err)

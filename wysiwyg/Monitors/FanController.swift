@@ -53,8 +53,17 @@ final class FanController: ObservableObject {
     private let defaultsPrefix = "wysiwyg.fan."
     static let adminHint = "Direct control is blocked for this app — set your speed, then Apply to run the helper (one system password prompt)."
 
+    /// Long-lived SMC connection so repeated refreshes reuse key metadata.
+    private var smc: FanSMCConnection?
+    /// Fanless Macs: don't re-open the SMC every refresh just to get nothing.
+    private var noFansUntil: Date?
+    /// UserDefaults is written once the slider has been still for a moment,
+    /// instead of on every drag event.
+    private var fractionSaveTasks: [Int: Task<Void, Never>] = [:]
+
     init() {
-        refresh()
+        // Intentionally no SMC read here: opening the dashboard performs the
+        // first refresh, so launch stays I/O-free.
     }
 
     /// True when this fan has a pending change that needs the admin helper.
@@ -69,7 +78,7 @@ final class FanController: ObservableObject {
     // MARK: - Refresh (read-only, safe without privileges)
 
     func refresh() {
-        let infos = FanSMC.readFans()
+        let infos = hardwareInfos()
         guard !infos.isEmpty else {
             if fans.isEmpty { isAvailable = false }
             return
@@ -113,7 +122,9 @@ final class FanController: ObservableObject {
         guard let i = fans.firstIndex(where: { $0.index == index }) else { return }
         fans[i].mode = mode
         fans[i].writeError = nil
+        fractionSaveTasks[index]?.cancel()
         UserDefaults.standard.set(mode.rawValue, forKey: "\(defaultsPrefix)\(index).mode")
+        saveFraction(fans[i].manualFraction, for: index, immediately: true)
         if mode == .manual {
             commitManual(at: i)
         } else {
@@ -121,12 +132,25 @@ final class FanController: ObservableObject {
         }
     }
 
-    func setManualFraction(_ fraction: Double, for index: Int) {
+    func setManualFraction(_ fraction: Double, for index: Int, commit: Bool = true) {
         guard let i = fans.firstIndex(where: { $0.index == index }) else { return }
         fans[i].manualFraction = min(1, max(0, fraction))
-        UserDefaults.standard.set(fans[i].manualFraction, forKey: "\(defaultsPrefix)\(index).fraction")
+        saveFraction(fans[i].manualFraction, for: index, immediately: commit)
         if directWriteWorks == false {
             // Unprivileged: keep as pending, don't spam failing SMC writes.
+            if fans[i].writeError == nil { fans[i].writeError = Self.adminHint }
+            return
+        }
+        guard commit else { return }
+        fans[i].writeError = nil
+        commitManual(at: i)
+    }
+
+    /// Slider released: persist the pending value and write it once.
+    func commitManualFraction(for index: Int) {
+        guard let i = fans.firstIndex(where: { $0.index == index }) else { return }
+        saveFraction(fans[i].manualFraction, for: index, immediately: true)
+        if directWriteWorks == false {
             if fans[i].writeError == nil { fans[i].writeError = Self.adminHint }
             return
         }
@@ -134,10 +158,25 @@ final class FanController: ObservableObject {
         commitManual(at: i)
     }
 
+    private func saveFraction(_ fraction: Double, for index: Int, immediately: Bool) {
+        fractionSaveTasks[index]?.cancel()
+        let key = "\(defaultsPrefix)\(index).fraction"
+        let value = min(1, max(0, fraction))
+        if immediately {
+            fractionSaveTasks[index] = nil
+            UserDefaults.standard.set(value, forKey: key)
+            return
+        }
+        fractionSaveTasks[index] = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 400_000_000)
+            guard !Task.isCancelled else { return }
+            UserDefaults.standard.set(value, forKey: key)
+        }
+    }
+
     func setFullSpeed(for index: Int) {
         guard let i = fans.firstIndex(where: { $0.index == index }) else { return }
         fans[i].manualFraction = 1.0
-        UserDefaults.standard.set(1.0, forKey: "\(defaultsPrefix)\(index).fraction")
         if fans[i].mode != .manual {
             setMode(.manual, for: index)
         } else {
@@ -300,7 +339,7 @@ final class FanController: ObservableObject {
 
     /// Re-read hardware without clobbering the user's mode/slider/error.
     private func refreshKeepingIntent() {
-        let infos = FanSMC.readFans()
+        let infos = hardwareInfos()
         for info in infos {
             guard let i = fans.firstIndex(where: { $0.index == info.index }) else { continue }
             fans[i].actualRPM = info.actual
@@ -309,5 +348,32 @@ final class FanController: ObservableObject {
             fans[i].targetRPM = info.target
             fans[i].firmwareMode = info.mode
         }
+    }
+
+    /// Reuse one SMC handle; if it went stale (sleep/wake), rematch once and
+    /// retry so the card recovers without a relaunch.
+    private func hardwareInfos() -> [FanHWInfo] {
+        if let until = noFansUntil, Date() < until { return [] }
+        if smc == nil { smc = FanSMCConnection.open() }
+        guard let smc else { return [] }
+        let infos = FanSMC.readFans(using: smc)
+        if !infos.isEmpty {
+            noFansUntil = nil
+            return infos
+        }
+        smc.close()
+        self.smc = nil
+        guard let fresh = FanSMCConnection.open() else {
+            noFansUntil = Date().addingTimeInterval(300)
+            return []
+        }
+        self.smc = fresh
+        let retried = FanSMC.readFans(using: fresh)
+        if retried.isEmpty {
+            noFansUntil = Date().addingTimeInterval(300)
+        } else {
+            noFansUntil = nil
+        }
+        return retried
     }
 }

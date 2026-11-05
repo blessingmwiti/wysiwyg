@@ -15,7 +15,7 @@ I hated how apps like iStat Menus and Stats occupied a bigger part of my menu ba
 ## Features
 
 - **One icon, one popup** — no Dock icon, no icon sprawl
-- **Live menu-bar label** — CPU% at idle, expands with ↓/↑ rates when traffic flows
+- **Live menu-bar label** — CPU% when idle (updated every second while the dashboard is open, every 5s when it's closed), expands with ↓/↑ rates when traffic flows
 - **CPU** — average, user/sys split, Performance + Efficiency clusters with per-core bars, 60s history
 - **Memory** — usage, swap, pressure tint, history
 - **GPU** — Performance + Standard devices with utilization, renderer/tiler split, temperature
@@ -26,6 +26,16 @@ I hated how apps like iStat Menus and Stats occupied a bigger part of my menu ba
 - **Sensors** — CPU/GPU temps, power draw in watts (where the hardware exposes them)
 - **Top processes** — by CPU and memory
 - **System** — chip, cores, macOS version, uptime, hostname
+
+## Performance
+
+Built to stay out of the way. While the popup is closed the app samples only
+what the menu-bar label needs, on a 5-second cadence; opening the dashboard
+switches to a 1-second cadence and refreshes every card immediately. Sampling
+pauses during sleep, display sleep, and screen lock. Expensive GPU, disk, SMC,
+and process readers use cached handles and are skipped entirely while hidden
+(apart from a slow fallback). In a Release build on an idle Mac this keeps
+usage under 1% CPU and around 21 MB of memory when closed.
 
 ## Requirements
 
@@ -73,7 +83,7 @@ the app would need a Developer ID + notarization — not set up yet.)
 
 ```sh
 # open in Xcode and press Run, or:
-xcodebuild build -project wysiwyg.xcodeproj -scheme wysiwyg -configuration Release
+xcodebuild build -project wysiwyg.xcodeproj -scheme wysiwyg -configuration Release -derivedDataPath build/DerivedData
 ```
 
 - Debug builds for your Mac only; **Release builds the universal binary**
@@ -82,11 +92,12 @@ xcodebuild build -project wysiwyg.xcodeproj -scheme wysiwyg -configuration Relea
 
 ## How it works
 
-Everything is read from public macOS APIs — Mach (`host_processor_info`,
-`vm_statistics64`), IOKit (`IOAccelerator`, `AppleSmartBattery`, `AppleSMC`),
-`libproc`, `sysctl`, `getifaddrs`. The only network call is a public-IP
-lookup (`api.ipify.org`). Where hardware exposes no counter (some VMs, some
-SMC keys on newer chips), the dashboard says "unavailable" instead of guessing.
+Everything is read from public macOS APIs — Mach (`host_statistics`,
+`host_processor_info`, `vm_statistics64`), IOKit (`IOAccelerator`,
+`AppleSmartBattery`, `AppleSMC`), `libproc`, `sysctl`, `getifaddrs`. The only
+network calls are the public-IP lookup (`api.ipify.org`) and the GitHub update
+check. Where hardware exposes no counter (some VMs, some SMC keys on newer
+chips), the dashboard says "unavailable" instead of guessing.
 
 ```
 wysiwyg/

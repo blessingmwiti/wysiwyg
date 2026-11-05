@@ -1,6 +1,6 @@
 import SwiftUI
 
-struct SensorsProcessesView: View {
+struct SensorsProcessesView: View, Equatable {
     let sensors: SensorReader.Snapshot
     let processes: [ProcessReader.Proc]
 

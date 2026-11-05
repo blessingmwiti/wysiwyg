@@ -3,6 +3,11 @@ import IOKit
 
 /// Disk space for all local volumes + best-effort R/W activity via IOKit.
 /// Works on Intel + Silicon, no sudo.
+///
+/// Energy: the volume list and the per-disk IORegistry counter services are
+/// cached (volumes 30 s, services 60 s). Per tick we read only the
+/// `Statistics` property of each cached service — a fraction of the cost of
+/// walking the registry and copying every property every two seconds.
 final class DiskReader {
     struct Volume: Equatable, Identifiable {
         let name: String
@@ -22,15 +27,43 @@ final class DiskReader {
         var boot: Volume? { volumes.first }
     }
 
-    private var prevByID: [UInt64: (read: UInt64, written: UInt64, at: Date)] = [:]
+    private struct Counter {
+        let id: UInt64
+        let service: io_service_t
+    }
 
-    func sample() -> Snapshot {
-        let volumes = Self.localVolumes()
-        let (readRate, writeRate) = ioRates()
+    private var prevByID: [UInt64: (read: UInt64, written: UInt64, at: Date)] = [:]
+    private var counters: [Counter] = []
+    private var nextDiscovery = Date.distantPast
+    private var volumeCache: [Volume] = []
+    private var nextVolumeRefresh = Date.distantPast
+    private var bsdByPath: [String: String] = [:]
+    private let volumeInterval: TimeInterval = 30
+    private let discoveryInterval: TimeInterval = 60
+
+    deinit {
+        counters.forEach { IOObjectRelease($0.service) }
+    }
+
+    func sample(forceVolumes: Bool = false) -> Snapshot {
+        let volumes = currentVolumes(force: forceVolumes)
+        let (readRate, writeRate) = ioRates(volumes: volumes)
         return Snapshot(volumes: volumes, readRate: readRate, writeRate: writeRate)
     }
 
     // MARK: - Volumes
+
+    private func currentVolumes(force: Bool) -> [Volume] {
+        let now = Date()
+        if force || volumeCache.isEmpty || now >= nextVolumeRefresh {
+            volumeCache = Self.localVolumes()
+            nextVolumeRefresh = now.addingTimeInterval(volumeInterval)
+            bsdByPath.removeAll(keepingCapacity: true)
+            // Remounts can change BSD names, so re-discover counters next tick.
+            nextDiscovery = .distantPast
+        }
+        return volumeCache
+    }
 
     private static func localVolumes() -> [Volume] {
         let fm = FileManager.default
@@ -74,30 +107,38 @@ final class DiskReader {
 
     // MARK: - IO activity (best effort)
 
-    private func ioRates() -> (Double?, Double?) {
-        let objs = Self.counterObjects()
-        guard !objs.isEmpty else { return (nil, nil) }
+    private func ioRates(volumes: [Volume]) -> (Double?, Double?) {
         let now = Date()
+        if counters.isEmpty || now >= nextDiscovery {
+            discoverCounters(volumes: volumes)
+        }
+        guard !counters.isEmpty else { return (nil, nil) }
+
         var r = 0.0, w = 0.0, havePrev = false
-        for o in objs {
-            if let p = prevByID[o.id] {
+        var liveIDs = Set<UInt64>()
+        liveIDs.reserveCapacity(counters.count)
+        for counter in counters {
+            guard let st = Self.stats(of: counter.service) else { continue }
+            liveIDs.insert(counter.id)
+            if let p = prevByID[counter.id] {
                 let dt = now.timeIntervalSince(p.at)
                 if dt > 0.05 {
                     // Lifetime counters only move forward; anything else is a
                     // reset (reboot) — and rebooted entry IDs are new keys.
-                    if o.read >= p.read { r += Double(o.read - p.read) / dt }
-                    if o.written >= p.written { w += Double(o.written - p.written) / dt }
+                    if st.read >= p.read { r += Double(st.read - p.read) / dt }
+                    if st.written >= p.written { w += Double(st.written - p.written) / dt }
                     havePrev = true
                 }
             }
-            prevByID[o.id] = (o.read, o.written, now)
+            prevByID[counter.id] = (st.read, st.written, now)
         }
-        let ids = Set(objs.map(\.id))
-        prevByID = prevByID.filter { ids.contains($0.key) }
+        if prevByID.count != liveIDs.count {
+            prevByID = prevByID.filter { liveIDs.contains($0.key) }
+        }
         return havePrev ? (r, w) : (0, 0)
     }
 
-    /// Whole-disk byte counters, one entry per physical disk.
+    /// Whole-disk byte counters, one service per physical disk.
     ///
     /// Method (same as Stats): for each local volume, resolve its BSD node
     /// (statfs, no extra frameworks), walk up the IORegistry chain, and take
@@ -107,10 +148,13 @@ final class DiskReader {
     /// AppleAPFSContainerScheme — so we probe the chain instead of assuming.
     /// Volumes sharing a disk (APFS volume group) dedupe by entry ID.
     /// All-zero Statistics (idle virtual drivers) are skipped.
-    private static func counterObjects() -> [(id: UInt64, read: UInt64, written: UInt64)] {
-        var out: [(id: UInt64, read: UInt64, written: UInt64)] = []
+    private func discoverCounters(volumes: [Volume]) {
+        counters.forEach { IOObjectRelease($0.service) }
+        counters.removeAll(keepingCapacity: true)
+        nextDiscovery = Date().addingTimeInterval(discoveryInterval)
+
         var seen = Set<UInt64>()
-        for volume in localVolumes() {
+        for volume in volumes {
             guard let bsd = bsdName(for: volume.path) else { continue }
             var svc: io_service_t = 0
             bsd.withCString { ptr in
@@ -128,25 +172,27 @@ final class DiskReader {
             defer { chain.forEach { IOObjectRelease($0) } }
             // Topmost bearer wins (whole-device aggregate over partitions).
             for service in chain.reversed() {
-                guard let st = nonzeroStats(of: service),
-                      let id = entryID(of: service),
+                guard Self.stats(of: service) != nil,
+                      let id = Self.entryID(of: service),
                       !seen.contains(id) else { continue }
                 seen.insert(id)
-                out.append((id, st.read, st.written))
+                // Keep one reference alive for the cache while we release the chain.
+                IOObjectRetain(service)
+                counters.append(Counter(id: id, service: service))
                 break
             }
         }
-        return out
     }
 
     /// Statistics with actual traffic; nil for missing or all-zero counters.
-    private static func nonzeroStats(of service: io_service_t) -> (read: UInt64, written: UInt64)? {
-        var props: Unmanaged<CFMutableDictionary>?
-        guard IORegistryEntryCreateCFProperties(service, &props, kCFAllocatorDefault, 0) == KERN_SUCCESS,
-              let dict = props?.takeRetainedValue() as? [String: Any],
-              let stats = dict["Statistics"] as? [String: Any] else { return nil }
-        let r = (stats["Bytes (Read)"] as? NSNumber)?.uint64Value ?? 0
-        let w = (stats["Bytes (Write)"] as? NSNumber)?.uint64Value ?? 0
+    /// Reads the single property instead of copying the whole registry entry.
+    private static func stats(of service: io_service_t) -> (read: UInt64, written: UInt64)? {
+        guard let unmanaged = IORegistryEntryCreateCFProperty(service, "Statistics" as CFString, kCFAllocatorDefault, 0) else {
+            return nil
+        }
+        guard let dict = unmanaged.takeRetainedValue() as? [String: Any] else { return nil }
+        let r = (dict["Bytes (Read)"] as? NSNumber)?.uint64Value ?? 0
+        let w = (dict["Bytes (Write)"] as? NSNumber)?.uint64Value ?? 0
         guard r > 0 || w > 0 else { return nil }
         return (r, w)
     }
@@ -158,7 +204,8 @@ final class DiskReader {
     }
 
     /// "/dev/disk3s1s1" for a mount path, via statfs (no extra frameworks).
-    private static func bsdName(for path: String) -> String? {
+    private func bsdName(for path: String) -> String? {
+        if let cached = bsdByPath[path] { return cached }
         var st = statfs()
         guard statfs(path, &st) == 0 else { return nil }
         let size = MemoryLayout.size(ofValue: st.f_mntfromname)
@@ -166,6 +213,8 @@ final class DiskReader {
             $0.withMemoryRebound(to: CChar.self, capacity: size) { String(cString: $0) }
         }
         guard full.hasPrefix("/dev/") else { return nil }
-        return String(full.dropFirst("/dev/".count))
+        let name = String(full.dropFirst("/dev/".count))
+        bsdByPath[path] = name
+        return name
     }
 }

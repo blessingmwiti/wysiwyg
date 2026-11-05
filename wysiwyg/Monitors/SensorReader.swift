@@ -1,7 +1,7 @@
 import Foundation
 import IOKit
 
-/// Temperature + fan + power readings via AppleSMC. Read-only, no sudo, no helper.
+/// Temperature + power readings via AppleSMC. Read-only, no sudo, no helper.
 ///
 /// What we learned probing real hardware (Apple M5, 2779 SMC keys):
 /// - Intel temps are `sp78` (big-endian fixed point); Apple Silicon temps
@@ -13,6 +13,9 @@ import IOKit
 ///   PDTR/PHPC/PHPS/PMVR/PMVC/PPMR/PPBR are workload-correlated rails
 ///   (DAC'24) shown under their key names — honest labels, no guessing.
 /// Nothing answers -> `.isAvailable == false` and the UI says so.
+///
+/// Energy: one persistent AppleSMC connection with the shared metadata
+/// cache, and the unused fan readings (never displayed) were removed.
 final class SensorReader {
     struct Reading: Equatable, Identifiable {
         let label: String
@@ -47,9 +50,10 @@ final class SensorReader {
     // Discovered on first successful sample; nil = not yet discovered.
     private var cpuKeys: [String]?
     private var gpuKeys: [String]?
-    private var fanKeys: [String]?
     private var powerKeys: [String]?
     private var discoveryDone = false
+    private var hadReadings = false
+    private var connection: FanSMCConnection?
 
     /// Friendly names for attested keys; anything else shows its key name.
     private let powerLabels = ["PSTR": "System"]
@@ -62,15 +66,41 @@ final class SensorReader {
         "PSTR", "PDTR", "PHPC", "PHPS", "PMVR", "PMVC", "PPMR", "PPBR"
     ]
 
+    deinit {
+        connection?.close()
+    }
+
     func sample() -> Snapshot {
-        guard let smc = SMCConnection.open() else { return Snapshot(readings: []) }
-        defer { smc.close() }
+        guard let smc = connect() else { return Snapshot(readings: []) }
+        var out = read(smc)
+        if out.isEmpty, discoveryDone, hadReadings {
+            // Stale handle after sleep/wake: reconnect once and rediscover.
+            connection?.close()
+            connection = nil
+            discoveryDone = false
+            cpuKeys = nil
+            gpuKeys = nil
+            powerKeys = nil
+            guard let fresh = connect() else { return Snapshot(readings: []) }
+            out = read(fresh)
+        }
+        if !out.isEmpty { hadReadings = true }
+        return Snapshot(readings: out)
+    }
+
+    private func connect() -> FanSMCConnection? {
+        if let connection { return connection }
+        guard let smc = FanSMCConnection.open() else { return nil }
+        connection = smc
+        return smc
+    }
+
+    private func read(_ smc: FanSMCConnection) -> [Reading] {
         var out: [Reading] = []
 
         if !discoveryDone {
             cpuKeys = smc.discoverTemperatureKeys(from: cpuCandidates, max: 8)
             gpuKeys = smc.discoverTemperatureKeys(from: gpuCandidates, max: 6)
-            fanKeys = smc.discoverFanKeys()
             powerKeys = smc.discoverPowerKeys(from: powerCandidates, max: 8)
             discoveryDone = true
         }
@@ -93,37 +123,13 @@ final class SensorReader {
                 out.append(Reading(label: label, valueText: String(format: "%.1f W", w), kind: .power))
             }
         }
-        for (i, key) in (fanKeys ?? []).prefix(2).enumerated() {
-            if let rpm = smc.fanSpeed(forKey: key) {
-                let label = (fanKeys?.count ?? 1) == 1 ? "Fan" : "Fan \(i + 1)"
-                out.append(Reading(label: label, valueText: String(format: "%.0f rpm", rpm), kind: .fan))
-            }
-        }
-        return Snapshot(readings: out)
+        return out
     }
 }
 
-// MARK: - Minimal read-only SMC client
+// MARK: - Sensor decoders (shared SMC client, shared metadata cache)
 
-private final class SMCConnection {
-    private var conn: io_connect_t = 0
-
-    static func open() -> SMCConnection? {
-        let c = SMCConnection()
-        var iterator: io_iterator_t = 0
-        guard IOServiceGetMatchingServices(kIOMainPortDefault, IOServiceMatching("AppleSMC"), &iterator) == KERN_SUCCESS else { return nil }
-        defer { IOObjectRelease(iterator) }
-        let service = IOIteratorNext(iterator)
-        guard service != 0 else { return nil }
-        defer { IOObjectRelease(service) }
-        guard IOServiceOpen(service, mach_task_self_, 0, &c.conn) == KERN_SUCCESS else { return nil }
-        return c
-    }
-
-    func close() {
-        if conn != 0 { IOServiceClose(conn); conn = 0 }
-    }
-
+extension FanSMCConnection {
     /// Any supported temp encoding (Intel sp78, Silicon flt-LE). Nil if absent/garbage.
     func temperature(forKey key: String) -> Double? {
         guard let val = readKey(key), val.dataSize >= 2 else { return nil }
@@ -145,28 +151,6 @@ private final class SMCConnection {
         return c
     }
 
-    /// Fan RPM: Silicon `flt `-LE (F0Ac), Intel `fpe2`.
-    func fanSpeed(forKey key: String) -> Double? {
-        guard let val = readKey(key), val.dataSize >= 2 else { return nil }
-        let b = val.bytes
-        switch val.dataType {
-        case "fpe2":
-            let rpm = Double((Int(b[0]) << 6) + (Int(b[1]) >> 2))
-            return (rpm >= 0 && rpm < 20000) ? rpm : nil
-        case "flt ":
-            guard val.dataSize >= 4 else { return nil }
-            let bits = UInt32(b[0]) | UInt32(b[1]) << 8 | UInt32(b[2]) << 16 | UInt32(b[3]) << 24
-            let rpm = Double(Float(bitPattern: bits))
-            return (rpm >= 0 && rpm < 20000) ? rpm : nil
-        default:
-            return nil
-        }
-    }
-
-    func discoverTemperatureKeys(from candidates: [String], max: Int) -> [String] {
-        candidates.filter { temperature(forKey: $0) != nil }.prefix(max).map { $0 }
-    }
-
     /// Power meters in watts (`flt `-LE). Nil if absent or implausible.
     func power(forKey key: String) -> Double? {
         guard let val = readKey(key), val.dataSize >= 4, val.dataType == "flt " else { return nil }
@@ -177,70 +161,23 @@ private final class SMCConnection {
         return w
     }
 
-    func discoverPowerKeys(from candidates: [String], max: Int) -> [String] {
-        candidates.filter { power(forKey: $0) != nil }.prefix(max).map { $0 }
-    }
-
-    func discoverFanKeys() -> [String] {
+    func discoverTemperatureKeys(from candidates: [String], max: Int) -> [String] {
         var keys: [String] = []
-        if let n = fanCount(), n > 0 {
-            for i in 0..<min(n, 4) {
-                let k = String(format: "F%01dAc", i)
-                if fanSpeed(forKey: k) != nil { keys.append(k) }
-            }
-        }
-        if keys.isEmpty {
-            for k in ["F0Ac", "F1Ac"] where fanSpeed(forKey: k) != nil { keys.append(k) }
+        keys.reserveCapacity(max)
+        for key in candidates {
+            if keys.count >= max { break }
+            if temperature(forKey: key) != nil { keys.append(key) }
         }
         return keys
     }
 
-    private func fanCount() -> Int? {
-        guard let val = readKey("FNum"), val.dataSize >= 1 else { return nil }
-        switch val.dataType {
-        case "ui8 ": return Int(val.bytes[0])
-        case "ui16": return Int(UInt16(val.bytes[0]) << 8 | UInt16(val.bytes[1]))
-        default: return nil
+    func discoverPowerKeys(from candidates: [String], max: Int) -> [String] {
+        var keys: [String] = []
+        keys.reserveCapacity(max)
+        for key in candidates {
+            if keys.count >= max { break }
+            if power(forKey: key) != nil { keys.append(key) }
         }
-    }
-
-    // MARK: protocol
-
-    private struct Value {
-        var dataSize: UInt32 = 0
-        var dataType: String = ""
-        var bytes: [UInt8] = Array(repeating: 0, count: 32)
-    }
-
-    private func readKey(_ key: String) -> Value? {
-        guard key.utf8.count == 4 else { return nil }
-        var code: UInt32 = 0
-        for b in key.utf8 { code = (code << 8) | UInt32(b) }
-
-        var input = SMCParam(key: code, data8: 9) // READ_KEYINFO
-        var output = SMCParam()
-        guard call(&input, &output) == KERN_SUCCESS else { return nil }
-
-        var val = Value()
-        val.dataSize = output.keyInfoSize
-        val.dataType = fourCC(output.keyInfoType)
-        guard val.dataSize > 0, val.dataSize <= 32 else { return nil }
-
-        input = SMCParam(key: code, data8: 5, keyInfoSize: output.keyInfoSize) // READ_BYTES
-        output = SMCParam()
-        guard call(&input, &output) == KERN_SUCCESS else { return nil }
-        val.bytes = output.byteArray
-        return val
-    }
-
-    private func fourCC(_ v: UInt32) -> String {
-        String(bytes: [UInt8((v >> 24) & 0xFF), UInt8((v >> 16) & 0xFF),
-                       UInt8((v >> 8) & 0xFF), UInt8(v & 0xFF)], encoding: .ascii) ?? ""
-    }
-
-    private func call(_ input: inout SMCParam, _ output: inout SMCParam) -> kern_return_t {
-        let inputSize = MemoryLayout<SMCParam>.stride
-        var outputSize = MemoryLayout<SMCParam>.stride
-        return IOConnectCallStructMethod(conn, 2, &input, inputSize, &output, &outputSize)
+        return keys
     }
 }

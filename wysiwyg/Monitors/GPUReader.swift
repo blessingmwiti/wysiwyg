@@ -10,6 +10,10 @@ import Metal
 /// Multi-GPU Macs (Intel iGPU + AMD dGPU, eGPU) expose one IOAccelerator
 /// per device — we return all of them and flag the discrete / fastest one
 /// as Performance, the rest as Standard (integrated/efficiency).
+///
+/// Energy: accelerator services are discovered once a minute and kept
+/// alive; each sample reads just the `PerformanceStatistics` property.
+/// Metal is touched lazily, only if the registry has no model name.
 final class GPUReader {
     struct Device: Equatable {
         let name: String
@@ -44,17 +48,27 @@ final class GPUReader {
         }
     }
 
-    private let fallbackName: String = {
-        MTLCreateSystemDefaultDevice()?.name ?? "GPU"
-    }()
+    private struct Service {
+        let service: io_service_t
+    }
+
+    private var services: [Service] = []
+    private var nextDiscovery = Date.distantPast
+    private var lastReason = "No GPU counters on this Mac"
+    private let discoveryInterval: TimeInterval = 60
+    /// Only initialized when a device doesn't expose its own model string.
+    private lazy var fallbackName: String = MTLCreateSystemDefaultDevice()?.name ?? "GPU"
+
+    deinit {
+        services.forEach { IOObjectRelease($0.service) }
+    }
 
     func sample() -> State {
-        let matching = IOServiceMatching("IOAccelerator")
-        var iterator: io_iterator_t = 0
-        guard IOServiceGetMatchingServices(kIOMainPortDefault, matching, &iterator) == KERN_SUCCESS else {
-            return .unavailable(reason: "IORegistry unavailable")
+        let now = Date()
+        if services.isEmpty || now >= nextDiscovery {
+            discover()
         }
-        defer { IOObjectRelease(iterator) }
+        guard !services.isEmpty else { return .unavailable(reason: lastReason) }
 
         struct Raw {
             let name: String
@@ -64,26 +78,21 @@ final class GPUReader {
             let temp: Double?
         }
         var raws: [Raw] = []
-        var service = IOIteratorNext(iterator)
-        while service != 0 {
-            defer { IOObjectRelease(service) }
-            var props: Unmanaged<CFMutableDictionary>?
-            if IORegistryEntryCreateCFProperties(service, &props, kCFAllocatorDefault, 0) == KERN_SUCCESS,
-               let dict = props?.takeRetainedValue() as? [String: Any],
-               let stats = dict["PerformanceStatistics"] as? [String: Any] {
-                let (overall, renderer, tiler) = Self.utilization(from: stats)
-                let name = (stats["model"] as? String) ?? fallbackName
-                var temp: Double?
-                if let t = (stats["Temperature(C)"] as? NSNumber)?.intValue, t > 0, t < 130 {
-                    temp = Double(t)
-                }
-                raws.append(Raw(name: name, util: overall, renderer: renderer, tiler: tiler, temp: temp))
+        raws.reserveCapacity(services.count)
+        for entry in services {
+            guard let stats = Self.performanceStats(of: entry.service) else { continue }
+            let (overall, renderer, tiler) = Self.utilization(from: stats)
+            let name = (stats["model"] as? String) ?? fallbackName
+            var temp: Double?
+            if let t = (stats["Temperature(C)"] as? NSNumber)?.intValue, t > 0, t < 130 {
+                temp = Double(t)
             }
-            service = IOIteratorNext(iterator)
+            raws.append(Raw(name: name, util: overall, renderer: renderer, tiler: tiler, temp: temp))
         }
 
         guard !raws.isEmpty else {
-            return .unavailable(reason: "No GPU counters on this Mac")
+            lastReason = "No GPU counters on this Mac"
+            return .unavailable(reason: lastReason)
         }
 
         // Classify: discrete markers win; otherwise the busiest device is Performance.
@@ -113,6 +122,37 @@ final class GPUReader {
         // Performance first for a stable UI order.
         devices.sort { ($0.isPerformance ? 0 : 1, $0.name) < ($1.isPerformance ? 0 : 1, $1.name) }
         return .available(devices: devices)
+    }
+
+    /// Cache accelerator services; read only their stats on each sample.
+    private func discover() {
+        services.forEach { IOObjectRelease($0.service) }
+        services.removeAll(keepingCapacity: true)
+        nextDiscovery = Date().addingTimeInterval(discoveryInterval)
+
+        let matching = IOServiceMatching("IOAccelerator")
+        var iterator: io_iterator_t = 0
+        guard IOServiceGetMatchingServices(kIOMainPortDefault, matching, &iterator) == KERN_SUCCESS else {
+            lastReason = "IORegistry unavailable"
+            return
+        }
+        defer { IOObjectRelease(iterator) }
+        var service = IOIteratorNext(iterator)
+        while service != 0 {
+            // Keep one reference for the cache; release the iterator's reference.
+            IOObjectRetain(service)
+            services.append(Service(service: service))
+            IOObjectRelease(service)
+            service = IOIteratorNext(iterator)
+        }
+        if services.isEmpty { lastReason = "No GPU counters on this Mac" }
+    }
+
+    private static func performanceStats(of service: io_service_t) -> [String: Any]? {
+        guard let unmanaged = IORegistryEntryCreateCFProperty(service, "PerformanceStatistics" as CFString, kCFAllocatorDefault, 0) else {
+            return nil
+        }
+        return unmanaged.takeRetainedValue() as? [String: Any]
     }
 
     /// Returns (overall, renderer, tiler) as 0...1 fractions.
