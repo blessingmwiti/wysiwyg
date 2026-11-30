@@ -2,7 +2,17 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
-	<key>com.apple.security.app-sandbox</key>
-	<false/>
+	<!--
+	  Deliberately empty.
+
+	  wysiwyg is not sandboxed: fan control writes SMC keys as root through the
+	  bundled fanhelper, and App Sandbox forbids both the private SMC interface
+	  and privilege escalation. That rules out the Mac App Store anyway, so the
+	  app ships as a Developer ID build with the hardened runtime on.
+
+	  Setting com.apple.security.app-sandbox to <false/> here just asserts a
+	  value the hardened runtime already implies, and App Store Connect rejects
+	  it outright. Leave the dictionary empty.
+	-->
 </dict>
 </plist>
